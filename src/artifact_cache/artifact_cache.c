@@ -25,6 +25,85 @@ ac_init(void)
 ////////////////////////////////
 //~ rjf: Cache Lookups
 
+internal B32
+ac_request_is_cancelled(AC_Request *request)
+{
+  return (ins_atomic_ptr_eval(request->cancel_token) != 0 &&
+          ins_atomic_u32_eval(&request->cancel_token->cancelled));
+}
+
+internal void
+ac_cancel_request(AC_Cache *cache, AC_Request *request)
+{
+  AC_CancelToken *token = ins_atomic_ptr_eval_assign(&request->cancel_token, 0);
+  if(token)
+  {
+    U64 ref_count = ins_atomic_u32_dec_eval(&token->ref_count);
+    if(ref_count == 0)
+    {
+      U64     stripe_idx = token->stripe_idx;
+      Stripe *stripe     = &cache->stripes.v[stripe_idx];
+      RWMutexScope(stripe->rw_mutex, 1)
+      {
+        // zero out as a precaution
+        MemoryZeroStruct(token);
+
+        // put cancel token on free stack
+        AC_CancelToken **free_stack = &cache->cancel_token_free_stacks[stripe_idx];
+        token->next = *free_stack;
+        *free_stack = token;
+      }
+    }
+  }
+}
+
+internal void
+ac_abandon_request(AC_Cache *cache, AC_Request *request)
+{
+  U64      hash       = u64_hash_from_str8(request->key);
+  U64      slot_idx   = hash%cache->slots_count;
+  AC_Slot *slot       = &cache->slots[slot_idx];
+  Stripe  *stripe     = stripe_from_slot_idx(&cache->stripes, slot_idx);
+  B32      do_cancel  = 0;
+  RWMutexScope(stripe->rw_mutex, 1)
+  {
+    // find node with the request
+    for EachNode(n, AC_Node, slot->first)
+    {
+      if(str8_match(n->key, request->key, 0))
+      {
+        // was request already abandoned? -> do nothing
+        if(n->active_cancel_token == request->cancel_token)
+        {
+          // remove cancel token from the node (ref is decremented later in the release)
+          n->active_cancel_token = 0;
+
+          // decrement work ref count
+          if(ins_atomic_u64_eval(&n->working_count) != 0)
+          {
+            // TODO: @ns: why are we using dec everywhere in lieu ins_atomic_u64_eval_assign?
+            // working_count is always 0 or 1
+            ins_atomic_u64_dec_eval(&n->working_count); 
+          }
+
+          // drop the strip mutex first and then do release (it is possible to inline
+          // release function to reduce mutex takes but then release logic would
+          // live in two places, and current approach does not cause any significant
+          // perf penalties anyway)
+          do_cancel = 1;
+
+          break;
+        }
+      }
+    }
+  }
+
+  if(do_cancel)
+  {
+    ac_cancel_request(cache, request);
+  }
+}
+
 internal AC_Artifact
 ac_artifact_from_key_(Access *access, String8 key, AC_ArtifactParams *params, U64 endt_us)
 {
@@ -58,6 +137,7 @@ ac_artifact_from_key_(Access *access, String8 key, AC_ArtifactParams *params, U6
           cache->slots_count = Max(256, params->slots_count);
           cache->slots = push_array(cache_stripe->arena, AC_Slot, cache->slots_count);
           cache->stripes = stripe_array_alloc(cache_stripe->arena);
+          cache->cancel_token_free_stacks = push_array(cache_stripe->arena, AC_CancelToken *, cache->stripes.count);
         }
       }
       if(cache != 0)
@@ -148,6 +228,30 @@ ac_artifact_from_key_(Access *access, String8 key, AC_ArtifactParams *params, U6
       if(need_request)
       {
         need_request = 0;
+
+        // create cancel token
+        AC_CancelToken *cancel_token;
+        {
+          U64              stripe_idx = slot_idx%cache->stripes.count;
+          AC_CancelToken **free_stack = &cache->cancel_token_free_stacks[stripe_idx];
+          cancel_token = *free_stack;
+          if(cancel_token)
+          {
+            *free_stack = cancel_token->next;
+          }
+          else
+          {
+            cancel_token = push_array_no_zero(stripe->arena, AC_CancelToken, 1);
+          }
+          MemoryZeroStruct(cancel_token);
+          cancel_token->stripe_idx  = safe_cast_u32(stripe_idx);
+          cancel_token->ref_count   = 2; // one ref for the cache node, one for the queued request
+        }
+
+        // assign cancel token to the AC_Node
+        ins_atomic_ptr_eval_assign(&node->active_cancel_token, cancel_token);
+
+        // queue new request
         MutexScope(req_batch->mutex)
         {
           AC_RequestNode *n = push_array(req_batch->arena, AC_RequestNode, 1);
@@ -161,11 +265,12 @@ ac_artifact_from_key_(Access *access, String8 key, AC_ArtifactParams *params, U6
             SLLQueuePush(req_batch->first_thin, req_batch->last_thin, n);
             req_batch->thin_count += 1;
           }
-          n->v.key = str8_copy(req_batch->arena, key);
-          n->v.gen = params->gen;
-          n->v.cancel_signal = &node->cancelled;
-          n->v.create = params->create;
+          n->v.key          = str8_copy(req_batch->arena, key);
+          n->v.gen          = params->gen;
+          n->v.cancel_token = cancel_token;
+          n->v.create       = params->create;
         }
+
         cond_var_broadcast(async_tick_start_cond_var);
         ins_atomic_u32_eval_assign(&async_loop_again, 1);
         if(params->flags & AC_Flag_HighPriority)
@@ -372,26 +477,12 @@ ac_async_tick(void)
         // rjf: compute val
         B32 retry = 0;
         U64 gen = r->gen;
-        AC_Artifact val = r->create(r->key, r->cancel_signal, &retry, &gen);
-        
-        // rjf: retry? -> resubmit request
-        if(retry && lane_idx() == 0 && !ins_atomic_u32_eval(r->cancel_signal))
-        {
-          AC_RequestBatch *batch = &ac_shared->req_batches[task_idx];
-          MutexScope(batch->mutex)
-          {
-            AC_RequestNode *n = push_array(batch->arena, AC_RequestNode, 1);
-            SLLQueuePush(batch->first_wide, batch->last_wide, n);
-            batch->wide_count += 1;
-            MemoryCopyStruct(&n->v, r);
-            n->v.key = str8_copy(batch->arena, n->v.key);
-          }
-          ins_atomic_u32_eval_assign(&async_loop_again, 1);
-        }
+        AC_Artifact val = r->create(r->key, &r->cancel_token->cancelled, &retry, &gen);
+        B32 request_requeued = 0;
         
         // rjf: create function -> cache
         AC_Cache *cache = 0;
-        if(!retry && lane_idx() == 0)
+        if(lane_idx() == 0)
         {
           U64 cache_hash = u64_hash_from_str8(str8_struct(&r->create));
           U64 cache_slot_idx = cache_hash%ac_shared->cache_slots_count;
@@ -409,6 +500,26 @@ ac_async_tick(void)
           }
         }
         
+        // rjf: retry? -> resubmit request
+        if(retry && lane_idx() == 0 && !ac_request_is_cancelled(r))
+        {
+          AC_RequestBatch *batch = &ac_shared->req_batches[task_idx];
+          MutexScope(batch->mutex)
+          {
+            AC_RequestNode *n = push_array(batch->arena, AC_RequestNode, 1);
+            SLLQueuePush(batch->first_wide, batch->last_wide, n);
+            batch->wide_count += 1;
+            MemoryCopyStruct(&n->v, r);
+            n->v.key = str8_copy(batch->arena, n->v.key);
+          }
+          ins_atomic_u32_eval_assign(&async_loop_again, 1);
+          request_requeued = 1;
+        }
+        else if(retry && lane_idx() == 0)
+        {
+          ac_abandon_request(cache, r);
+        }
+        
         // rjf: write value into cache
         if(!retry && lane_idx() == 0)
         {
@@ -416,24 +527,34 @@ ac_async_tick(void)
           U64 slot_idx = hash%cache->slots_count;
           AC_Slot *slot = &cache->slots[slot_idx];
           Stripe *stripe = stripe_from_slot_idx(&cache->stripes, slot_idx);
+          B32 do_request_cancel = 0;
           RWMutexScope(stripe->rw_mutex, 1)
           {
             for(AC_Node *n = slot->first; n != 0; n = n->next)
             {
-              if(str8_match(n->key, r->key, 0))
+              if(str8_match(n->key, r->key, 0) && n->active_cancel_token == r->cancel_token)
               {
                 n->last_completed_gen = gen;
                 n->val = val;
+                n->active_cancel_token = 0;
                 ins_atomic_u64_dec_eval(&n->working_count);
                 ins_atomic_u64_inc_eval(&n->completion_count);
+                do_request_cancel = 1;
               }
             }
           }
+          if(do_request_cancel)
+          {
+            ac_cancel_request(cache, r);
+          }
           cond_var_broadcast(stripe->cv);
         }
-        
         // rjf: increment count
         lane_sync();
+        if(lane_idx() == 0 && !request_requeued)
+        {
+          ac_cancel_request(cache, r);
+        }
         done_wide_count += 1;
       }
     }
@@ -478,29 +599,14 @@ ac_async_tick(void)
         // rjf: compute val
         B32 retry = 0;
         U64 gen = r->gen;
-        AC_Artifact val = r->create(r->key, r->cancel_signal, &retry, &gen);
+        AC_Artifact val = r->create(r->key, &r->cancel_token->cancelled, &retry, &gen);
+        B32 request_requeued = 0;
         
         // rjf: restore wide lane ctx
         lane_ctx(lane_ctx_restore);
         
-        // rjf: retry? -> resubmit request
-        if(retry && !ins_atomic_u32_eval(r->cancel_signal))
-        {
-          AC_RequestBatch *batch = &ac_shared->req_batches[task_idx];
-          MutexScope(batch->mutex)
-          {
-            AC_RequestNode *n = push_array(batch->arena, AC_RequestNode, 1);
-            SLLQueuePush(batch->first_thin, batch->last_thin, n);
-            batch->thin_count += 1;
-            MemoryCopyStruct(&n->v, r);
-            n->v.key = str8_copy(batch->arena, n->v.key);
-          }
-          ins_atomic_u32_eval_assign(&async_loop_again, 1);
-        }
-        
         // rjf: create function -> cache
         AC_Cache *cache = 0;
-        if(!retry)
         {
           U64 cache_hash = u64_hash_from_str8(str8_struct(&r->create));
           U64 cache_slot_idx = cache_hash%ac_shared->cache_slots_count;
@@ -518,6 +624,26 @@ ac_async_tick(void)
           }
         }
         
+        // rjf: retry? -> resubmit request
+        if(retry && !ac_request_is_cancelled(r))
+        {
+          AC_RequestBatch *batch = &ac_shared->req_batches[task_idx];
+          MutexScope(batch->mutex)
+          {
+            AC_RequestNode *n = push_array(batch->arena, AC_RequestNode, 1);
+            SLLQueuePush(batch->first_thin, batch->last_thin, n);
+            batch->thin_count += 1;
+            MemoryCopyStruct(&n->v, r);
+            n->v.key = str8_copy(batch->arena, n->v.key);
+          }
+          ins_atomic_u32_eval_assign(&async_loop_again, 1);
+          request_requeued = 1;
+        }
+        else if(retry)
+        {
+          ac_abandon_request(cache, r);
+        }
+        
         // rjf: write value into cache
         if(!retry)
         {
@@ -525,20 +651,31 @@ ac_async_tick(void)
           U64 slot_idx = hash%cache->slots_count;
           AC_Slot *slot = &cache->slots[slot_idx];
           Stripe *stripe = stripe_from_slot_idx(&cache->stripes, slot_idx);
+          B32 released_node_ref = 0;
           RWMutexScope(stripe->rw_mutex, 1)
           {
             for(AC_Node *n = slot->first; n != 0; n = n->next)
             {
-              if(str8_match(n->key, r->key, 0))
+              if(str8_match(n->key, r->key, 0) && n->active_cancel_token == r->cancel_token)
               {
                 n->last_completed_gen = gen;
                 n->val = val;
+                n->active_cancel_token = 0;
                 ins_atomic_u64_dec_eval(&n->working_count);
                 ins_atomic_u64_inc_eval(&n->completion_count);
+                released_node_ref = 1;
               }
             }
           }
+          if(released_node_ref)
+          {
+            ac_cancel_request(cache, r);
+          }
           cond_var_broadcast(stripe->cv);
+        }
+        if(!request_requeued)
+        {
+          ac_cancel_request(cache, r);
         }
       }
       lane_sync();
@@ -634,7 +771,11 @@ ac_cancel_thread_entry_point(void *p)
                       }
                       else
                       {
-                        n->cancelled = 1;
+                        AC_CancelToken *token = n->active_cancel_token;
+                        if(token != 0)
+                        {
+                          ins_atomic_u32_eval_assign(&token->cancelled, 1);
+                        }
                       }
                     }
                   }

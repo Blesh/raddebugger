@@ -43,12 +43,21 @@ struct AC_ArtifactParams
 ////////////////////////////////
 //~ rjf: Cache Types
 
+typedef struct AC_CancelToken AC_CancelToken;
+struct AC_CancelToken
+{
+  AC_CancelToken *next;
+  B32 cancelled;
+  U32 ref_count;
+  U32 stripe_idx;
+};
+
 typedef struct AC_Request AC_Request;
 struct AC_Request
 {
   String8 key;
   U64 gen;
-  B32 *cancel_signal;
+  AC_CancelToken *cancel_token;
   AC_CreateFunctionType *create;
 };
 
@@ -76,8 +85,7 @@ struct AC_Node
   U64 working_count;
   U64 completion_count;
   U64 evict_threshold_us;
-  B32 cancelled;
-  U64 _unused_;
+  AC_CancelToken *active_cancel_token;
 };
 
 typedef struct AC_Slot AC_Slot;
@@ -99,6 +107,7 @@ struct AC_Cache
   U64 slots_count;
   AC_Slot *slots;
   StripeArray stripes;
+  AC_CancelToken **cancel_token_free_stacks;
 };
 
 typedef struct AC_RequestBatch AC_RequestBatch;
